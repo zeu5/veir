@@ -10,6 +10,7 @@ public import Veir.ConstantMaterialization
 public import Veir.Interpreter.RuntimeValue.Basic
 public import Veir.Interpreter.Interp
 public import Veir.Data.LLVM.Int.Basic
+public import Veir.Data.LLVM.Float
 public import Veir.Interfaces.DataLayoutInterfaces
 public import Veir.Interpreter.Memory
 
@@ -684,6 +685,7 @@ def RuntimeValue.storedType : RuntimeValue → Option Attribute
   | .int bw _ => some (.integerType (IntegerType.signless bw))
   | .byte bw _ => some (.byteType ⟨bw⟩)
   | .addr _ => some (.llvmPointerType .mk)
+  | .float ty _ => some (.floatType ty)
   | _ => none
 
 /-- Whether `n` is a valid LLVM alignment: a strictly positive power of two. -/
@@ -1463,6 +1465,32 @@ def Llvm.materializeConstant {OpInfo : Type} [HasOpInfo OpInfo] [HasDialect OpIn
     else none
   | _, _ => none
 
+/--
+Whether no fast-math flag is set. VeIR does not model the poison results and
+value changes the flags permit, so operations carrying any are not interpreted.
+-/
+def Llvm.noFastMath (flags : FastMathFlagsAttr) : Bool :=
+  !flags.nnan && !flags.ninf && !flags.nsz
+
+/-- The two operands of a floating-point operation, of one IEEE-754 type. -/
+def Llvm.floatOperands2 (operands : Array RuntimeValue) :
+    Option ((ty : FloatType) × Float.FloatValue ty.format × Float.FloatValue ty.format) :=
+  match operands.toList with
+  | [.float ty a, .float ty' b] =>
+    if h : ty' = ty ∧ LLVM.Float.isIEEE ty.format then some ⟨ty, a, h.1 ▸ b⟩ else none
+  | _ => none
+
+/-- The three operands of a floating-point operation, of one IEEE-754 type. -/
+def Llvm.floatOperands3 (operands : Array RuntimeValue) :
+    Option ((ty : FloatType) × Float.FloatValue ty.format × Float.FloatValue ty.format ×
+      Float.FloatValue ty.format) :=
+  match operands.toList with
+  | [.float ty a, .float ty' b, .float ty'' c] =>
+    if h : ty' = ty ∧ ty'' = ty ∧ LLVM.Float.isIEEE ty.format then
+      some ⟨ty, a, h.1 ▸ b, h.2.1 ▸ c⟩
+    else none
+  | _ => none
+
 /-- `llvm.bitcast` of `val` to `type`, which reinterprets its bits. -/
 def Llvm.bitcastValue (mem : MemoryState) (val : RuntimeValue) (type : Attribute) :
     Interp RuntimeValue :=
@@ -1480,6 +1508,10 @@ def Llvm.bitcastValue (mem : MemoryState) (val : RuntimeValue) (type : Attribute
   | .addr _, .llvmPointerType _ => .ok (val)
   | .addr val', .byteType ⟨bw⟩ =>
       if bw = 64 then .ok (.byte 64 val'.toByte) else .fail none
+  | .float ty v, .integerType ⟨bw, _⟩ =>
+      if h : ty.format.bitwidth = bw then .ok (.int bw (.val (h ▸ v.toBits))) else .fail none
+  | .int bw (.val v), .floatType ty =>
+      if h : bw = ty.format.bitwidth then .ok (.float ty (.ofBits (h ▸ v))) else .fail none
   | _, _ => none
 
 /--
@@ -1760,10 +1792,77 @@ def Llvm.interpretOp' (opType : Veir.Llvm) (properties : propertiesOf opType)
     let rhs := rhs.cast (by simpa using h)
     return (#[.int 1 (LLVM.Int.icmp lhs rhs properties.predicate)], mem, none)
   | .select => do
-    let [.int 1 cond, .int bw lhs, .int bw' rhs] := operands.toList | none
-    if h: bw' ≠ bw then none else
-    let rhs := rhs.cast (by simpa using h)
-    return (#[.int bw (LLVM.Int.select cond lhs rhs)], mem, none)
+    match operands.toList with
+    | [.int 1 cond, .int bw lhs, .int bw' rhs] =>
+      if h: bw' ≠ bw then none else
+      let rhs := rhs.cast (by simpa using h)
+      return (#[.int bw (LLVM.Int.select cond lhs rhs)], mem, none)
+    | [.int 1 cond, lhs@(.float ty _), rhs@(.float ty' _)] =>
+      if ty' ≠ ty then none else
+      -- A float cannot be poison here, so a poison condition cannot be represented.
+      let .val c := cond | none
+      return (#[if c = 1#1 then lhs else rhs], mem, none)
+    | _ => none
+  | .fadd => do
+    if !Llvm.noFastMath properties.attr then none
+    let ⟨ty, a, b⟩ ← Llvm.floatOperands2 operands
+    return (#[.float ty (LLVM.Float.fadd a b)], mem, none)
+  | .fsub => do
+    if !Llvm.noFastMath properties.attr then none
+    let ⟨ty, a, b⟩ ← Llvm.floatOperands2 operands
+    return (#[.float ty (LLVM.Float.fsub a b)], mem, none)
+  | .fmul => do
+    if !Llvm.noFastMath properties.attr then none
+    let ⟨ty, a, b⟩ ← Llvm.floatOperands2 operands
+    return (#[.float ty (LLVM.Float.fmul a b)], mem, none)
+  | .intr__fmuladd => do
+    -- The deterministic interpreter takes the unfused choice; see `Llvm.interpretOpCTree`.
+    if !Llvm.noFastMath properties.attr then none
+    let ⟨ty, a, b, c⟩ ← Llvm.floatOperands3 operands
+    return (#[.float ty (LLVM.Float.fmaUnfused a b c)], mem, none)
+  | .fneg => do
+    if !Llvm.noFastMath properties.attr then none
+    let [.float ty a] := operands.toList | none
+    if !LLVM.Float.isIEEE ty.format then none
+    return (#[.float ty (LLVM.Float.fneg a)], mem, none)
+  | .intr__fabs => do
+    if !Llvm.noFastMath properties.attr then none
+    let [.float ty a] := operands.toList | none
+    if !LLVM.Float.isIEEE ty.format then none
+    return (#[.float ty (LLVM.Float.fabs a)], mem, none)
+  | .fcmp => do
+    if !Llvm.noFastMath properties.fastmathFlags then none
+    let ⟨_, a, b⟩ ← Llvm.floatOperands2 operands
+    return (#[.int 1 (.val (LLVM.Float.fcmp properties.predicate a b))], mem, none)
+  | .sitofp => do
+    let [.int _ x] := operands.toList | none
+    let [⟨.floatType ty, _⟩] := resultTypes.toList | none
+    if !LLVM.Float.isIEEE ty.format then none
+    -- A float cannot be poison here, so a poison operand cannot be represented.
+    let r ← LLVM.Float.sitofp ty.format x
+    return (#[.float ty r], mem, none)
+  | .uitofp => do
+    let [.int _ x] := operands.toList | none
+    let [⟨.floatType ty, _⟩] := resultTypes.toList | none
+    if !LLVM.Float.isIEEE ty.format then none
+    let r ← LLVM.Float.uitofp ty.format x
+    return (#[.float ty r], mem, none)
+  | .fptosi => do
+    let [.float ty x] := operands.toList | none
+    let [⟨.integerType bw, _⟩] := resultTypes.toList | none
+    if !LLVM.Float.isIEEE ty.format then none
+    return (#[.int bw.bitwidth (LLVM.Float.fptosi bw.bitwidth x)], mem, none)
+  | .fptoui => do
+    let [.float ty x] := operands.toList | none
+    let [⟨.integerType bw, _⟩] := resultTypes.toList | none
+    if !LLVM.Float.isIEEE ty.format then none
+    return (#[.int bw.bitwidth (LLVM.Float.fptoui bw.bitwidth x)], mem, none)
+  | .fpext => do
+    let [.float ty x] := operands.toList | none
+    let [⟨.floatType ty', _⟩] := resultTypes.toList | none
+    if !(LLVM.Float.isIEEE ty.format && LLVM.Float.isIEEE ty'.format) then none
+    if !(ty.exponent ≤ ty'.exponent && ty.mantissa ≤ ty'.mantissa) then none
+    return (#[.float ty' (LLVM.Float.fpext ty'.format x)], mem, none)
   | .return => do
     return (#[], mem, some (.return operands))
   | .unreachable =>
@@ -1867,6 +1966,11 @@ def Llvm.interpretOp' (opType : Veir.Llvm) (properties : propertiesOf opType)
     | .addr .poison => return (#[.addr LLVM.Ptr.null], mem, none)
     | .addr (.val p) => return (#[.addr (.val p)], mem, none)
     | _ => none
+  | .intr__lifetime__start | .intr__lifetime__end => do
+    -- Lifetime markers are not modeled: the object stays accessible and keeps its
+    -- contents, so accesses LLVM makes UB outside the lifetime are defined here.
+    let [.addr _] := operands.toList | none
+    return (#[], mem, none)
   | .bitcast => do
     let [val] := operands.toList | none
     let [⟨type, _⟩] := resultTypes.toList | none

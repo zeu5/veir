@@ -203,6 +203,8 @@ def MemoryState.llvmStore (mem : MemoryState) (p : Pointer) (val : RuntimeValue)
         (ByteArray.empty.push (UInt8.ofBitVec v.poison)) (by simp)
   | .byte 64 v => mem.storeByte64 p v
   | .addr q => mem.storeByte64 p q.toByte
+  | .float ty v =>
+      if ty.format.bitwidth % 8 ≠ 0 then none else mem.storeBits p v.toBits 0
   | _ => none
 
 /--
@@ -289,6 +291,11 @@ def MemoryState.llvmLoad (mem : MemoryState) (p : Pointer) (type : TypeAttr)
       return .byte 64 (← mem.loadByte p 64)
   | Attribute.llvmPointerType _ =>
       return .addr (mem.ptrOfByte (← mem.loadByte p 64))
+  | Attribute.floatType ty =>
+      -- A float cannot be poison here, so loading a poison bit cannot be represented.
+      let b ← mem.loadByte p ty.format.bitwidth
+      if b.poison ≠ 0 then none
+      return .float ty (.ofBits b.val)
   | _ => none
 
 /--
